@@ -244,3 +244,11 @@ cython_debug/
 marimo/_static/
 marimo/_lsp/
 __marimo__/
+
+# Ignore everything in data...
+data/raw/*
+data/processed/*
+
+# ...except the .gitkeep files (so the folders stay)
+!data/raw/.gitkeep
+!data/processed/.gitkeep
