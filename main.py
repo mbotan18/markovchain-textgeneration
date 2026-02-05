@@ -2,68 +2,63 @@ import os
 import json
 from src.markov import MarkovChain
 
-# 1. Configuration
-# Get absolute path to ensure we find the folders correctly
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-PROCESSED_DIR = os.path.join(BASE_DIR, 'data', 'processed')
+# just getting the paths sorted
+base_dir = os.path.dirname(os.path.abspath(__file__))
+processed_dir = os.path.join(base_dir, 'data', 'processed')
 
 def load_tokens(filepath):
     with open(filepath, 'r', encoding='utf-8') as f:
         return json.load(f)
 
 def run_test():
-    # Check if we have processed data
-    if not os.path.exists(PROCESSED_DIR):
-        print(f"Directory not found: {PROCESSED_DIR}")
+    # make sure processed folder exists
+    if not os.path.exists(processed_dir):
+        print(f"can't find: {processed_dir}")
         return
 
-    # Find all JSON files in the processed directory
-    files = [f for f in os.listdir(PROCESSED_DIR) if f.endswith('.json')]
+    # grab all the json files
+    files = [f for f in os.listdir(processed_dir) if f.endswith('.json')]
     if not files:
-        print("No processed data found! Please run the preprocessing step (TextPipeline) first.")
+        print("no data found! run the preprocessing first")
         return
 
-    # 2. Load and Combine Data
+    # load everything up
     all_tokens = []
-    print(f"--- Loading data from {len(files)} files ---")
+    print(f"loading from {len(files)} files...")
     
     for filename in files:
-        file_path = os.path.join(PROCESSED_DIR, filename)
+        file_path = os.path.join(processed_dir, filename)
         try:
             file_tokens = load_tokens(file_path)
-            all_tokens.extend(file_tokens) # Add these tokens to the main list
-            print(f" -> Loaded {len(file_tokens)} tokens from {filename}")
+            all_tokens.extend(file_tokens)
+            print(f"loaded {len(file_tokens)} tokens from {filename}")
         except Exception as e:
-            print(f" -> Error loading {filename}: {e}")
+            print(f"error with {filename}: {e}")
 
-    print(f"Total State Space: {len(all_tokens)} tokens")
+    print(f"total tokens: {len(all_tokens)}")
 
-    # 3. Initialize and Train
-    # We use Order 2 (Trigrams)
+    # train the model - using order 2 for trigrams
     mc = MarkovChain(order=2) 
-    print("Training model...")
+    print("training...")
     mc.train(all_tokens)
-    print(f"Model trained with {len(mc.model)} unique states.")
+    print(f"done! got {len(mc.model)} unique states")
 
-    # 4. Test A: Automatic Generation
-    print("\n--- TEST A: Random Automatic Generation ---")
-    # Generate 3 samples to see the variety
+    # test it with random generation
+    print("\n=== random generation test ===")
     for i in range(3):
-        print(f"Sample {i+1}: {mc.generate(length=30)}")
+        print(f"{i+1}: {mc.generate(length=30)}")
 
-    # 5. Test B: User Input (Interactive Mode)
-    print("\n--- TEST B: User Input (Seed) ---")
-    print("Enter exactly 2 words to start (e.g. 'of the', 'I was'). Type 'q' to quit.")
+    # interactive part where you can give it a seed
+    print("\n=== seed input (type 'q' to quit) ===")
+    print("enter 2 words to start with")
     
     while True:
-        user_input = input("\nEnter seed: ")
+        user_input = input("\nseed: ")
         if user_input.lower() == 'q':
             break
         
-        # Pass the input directly to the generate function
-        # The validation logic inside markov.py will handle errors
         result = mc.generate(length=40, start_seed=user_input)
-        print(f"Result: {result}")
+        print(f"> {result}")
 
 if __name__ == "__main__":
     run_test()
