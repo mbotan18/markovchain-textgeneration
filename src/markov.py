@@ -4,390 +4,366 @@ import math
 from collections import defaultdict
 import sys
 
+
 class MarkovChain:
     """
-    Markov chain text generator with smoothing and temperature control.
-    
-    order: how many previous words to consider (default 2 = trigram)
-    smoothing: "laplace" for add-1, "none" for raw counts
+    Markov chain text generator.
+    Basically: given the last N words, predict what comes next.
+
+    order: how many previous words to look at (2 = trigram model, works best)
+    smoothing: "laplace" adds 1 to every count so unseen words don't get prob 0
+    backoff_discount: how much to discount probabilities when backing off to
+        shorter context. 0.4 is the value used in most n-gram backoff literature.
     """
-    
-    def __init__(self, order=2, smoothing="laplace"):
+
+    def __init__(self, order=2, smoothing="laplace", backoff_discount=0.4):
         self.order = order
         self.smoothing = smoothing
-        
-        # store raw counts so we can calculate probabilities later
-        # structure: {(word1, word2): {next_word: count}}
+        self.backoff_discount = backoff_discount
+        # {(word1, word2): {next_word: count}}
         self.frequencies = defaultdict(lambda: defaultdict(int))
-        
-        # vocabulary for smoothing calculations
         self.vocab = set()
-        
-        # cache probabilities so we don't recalculate them every time
-        self._prob_cache = {}
-    
+        self._prob_cache = {}  # cache so we don't recalculate the same state twice
+
     def train(self, tokens, show_progress=True):
-        """Train the model on a list of tokens"""
+        """Build the frequency table from a list of tokens."""
         if len(tokens) <= self.order:
             raise ValueError(f"need more than {self.order} tokens to train")
-        
-        # reset everything
+
         self.frequencies = defaultdict(lambda: defaultdict(int))
         self.vocab = set(tokens)
         self._prob_cache = {}
-        
+
         total = len(tokens) - self.order
-        
+
         if show_progress:
             print(f"training on {total:,} n-grams...")
-        
-        # progress tracking
-        update_every = max(1, total // 100)
-        last_pct = -1
-        
-        # build frequency table
+
+        # slide a window over the tokens and count (state -> next_word) pairs
         for i in range(total):
-            state = tuple(tokens[i : i + self.order])
+            state = tuple(tokens[i: i + self.order])
             next_word = tokens[i + self.order]
             self.frequencies[state][next_word] += 1
-            
-            # progress bar
-            if show_progress:
-                pct = int((i + 1) * 100 / total)
-                if pct > last_pct:
-                    last_pct = pct
-                    bar_len = 40
-                    filled = int(bar_len * (i + 1) / total)
-                    bar = '█' * filled + '-' * (bar_len - filled)
-                    sys.stdout.write(f"\r[{bar}] {pct}%")
-                    sys.stdout.flush()
-        
-        if show_progress:
-            bar = '█' * 40
-            sys.stdout.write(f"\r[{bar}] 100%\n")
-            print(f"done! {len(self.frequencies):,} unique states, vocab size: {len(self.vocab):,}")
 
-        # store all trigrams seen in training for novel trigram ratio
-        self.training_trigrams = set()
-        for i in range(len(tokens) - 2):
-            self.training_trigrams.add((tokens[i], tokens[i+1], tokens[i+2]))
-    
+            if show_progress and i % max(1, total // 40) == 0:
+                pct = int(i * 100 / total)
+                filled = pct // 2
+                sys.stdout.write(f"\r[{'█' * filled}{'.' * (50 - filled)}] {pct}%")
+                sys.stdout.flush()
+
+        if show_progress:
+            sys.stdout.write(f"\r[{'█' * 50}] 100%\n")
+            print(f"done! {len(self.frequencies):,} unique states, vocab: {len(self.vocab):,}")
+
+        # store (order+1)-grams so the novel ratio works correctly for all orders,
+        # not just order-2 (where trigrams would be correct by coincidence)
+        n = self.order + 1
+        self.training_ngrams = {
+            tuple(tokens[i: i + n])
+            for i in range(len(tokens) - (n - 1))
+        }
+
     def _get_probs(self, state):
         """
-        Calculate probability distribution for next word given state.
-        Uses smoothing to handle unseen words/states.
+        Returns a probability dict for the next word given a state.
+        Laplace smoothing: P(w) = (count(w) + 1) / (total_count + vocab_size)
+        This means every word gets a tiny non-zero probability even if unseen.
         """
-        # check cache first
         if state in self._prob_cache:
             return self._prob_cache[state]
-        
-        counts = self.frequencies.get(state, {})
-        vocab_size = len(self.vocab)
-        
-        if self.smoothing == "none":
-            # no smoothing - just raw probabilities
-            if not counts:
-                return {}
-            total = sum(counts.values())
-            probs = {word: count / total for word, count in counts.items()}
-        
-        elif self.smoothing == "laplace":
-            # add-one smoothing (helps with unseen words)
-            # formula: P(w) = (count(w) + 1) / (total + vocab_size)
-            total = sum(counts.values()) + vocab_size
-            probs = {word: (counts.get(word, 0) + 1) / total for word in self.vocab}
-        
-        else:
-            probs = {}
-        
-        # cache it
-        self._prob_cache[state] = probs
-        return probs
-    
-    def _backoff(self, state):
-        """
-        Stupid backoff - if we don't have data for the full state,
-        try using fewer words of context.
-        
-        e.g., if ("the", "quick", "brown") not found,
-        try ("quick", "brown"), then ("brown"), then give up
-        """
-        # try full state first
-        probs = self._get_probs(state)
-        if probs:
-            return probs, state
-        
-        # backoff: drop first word and try again
-        while len(state) > 1:
-            state = state[1:]  # remove first word
-            probs = self._get_probs(state)
-            if probs:
-                # found something! return with reduced weight
-                discounted = {w: p * 0.4 for w, p in probs.items()}
-                return discounted, state
-        
-        # nothing worked - return uniform over vocab
-        uniform = {w: 1.0 / len(self.vocab) for w in self.vocab}
-        return uniform, ()
-    
-    def _sample_with_temperature(self, probs, temperature=1.0):
-        """
-        Sample a word using temperature-based sampling.
-        
-        temperature < 1.0: more deterministic (picks high-prob words)
-        temperature = 1.0: normal sampling
-        temperature > 1.0: more random/creative
-        """
-        if not probs:
-            return random.choice(list(self.vocab))
-        
-        words = list(probs.keys())
-        probabilities = list(probs.values())
-        
-        if temperature == 1.0:
-            # normal sampling
-            return random.choices(words, weights=probabilities)[0]
-        
-        # apply temperature scaling
-        # formula: P'(w) = P(w)^(1/T) / sum(P(w)^(1/T))
-        scaled = [p ** (1.0 / temperature) for p in probabilities]
-        total = sum(scaled)
-        
-        if total == 0:
-            return random.choice(words)
-        
-        normalized = [s / total for s in scaled]
-        return random.choices(words, weights=normalized)[0]
-    
-    def generate(self, length=50, start_seed=None, temperature=1.0, use_backoff=True):
-        """
-        Generate text.
-        
-        length: number of words to generate
-        start_seed: starting words (space-separated string)
-        temperature: sampling temperature (default 1.0)
-        use_backoff: whether to use backoff for unseen states
-        """
-        if not self.frequencies:
-            return "error: model not trained yet"
-        
-        # get starting state
-        if start_seed:
-            words = start_seed.strip().split()
-            if len(words) != self.order:
-                return f"error: seed must have exactly {self.order} words for order-{self.order} model"
-            state = tuple(words)
-            
-            # check if we've seen this state
-            if state not in self.frequencies and not use_backoff:
-                return f"error: seed '{start_seed}' not in training data (try use_backoff=True)"
-        else:
-            # random start
-            state = random.choice(list(self.frequencies.keys()))
-        
-        output = list(state)
-        
-        # generate tokens
-        for _ in range(length):
-            if use_backoff:
-                probs, used_state = self._backoff(state)
-            else:
-                probs = self._get_probs(state)
-                if not probs:
-                    break  # dead end
-            
-            # sample next word
-            next_word = self._sample_with_temperature(probs, temperature)
-            output.append(next_word)
-            
-            # update state (sliding window)
-            state = tuple(output[-self.order:])
-        
-        NO_SPACE_BEFORE = set(",.'!?;:")
-        result = []
-        for i, token in enumerate(output):
-            if i == 0:
-                result.append(token)
-            elif token in NO_SPACE_BEFORE:
-                result.append(token)
-            else:
-                result.append(" " + token)
-        return "".join(result)
-    
-    def inspect_state(self, state_words):
-        """
-        Show the probability distribution for a given state.
-        Useful for understanding what the model learned.
-        """
-        if isinstance(state_words, str):
-            state = tuple(state_words.split())
-        else:
-            state = tuple(state_words)
-        
-        if len(state) != self.order:
-            print(f"error: state must have {self.order} words")
-            return
-        
-        probs = self._get_probs(state)
-        
-        if not probs:
-            print(f"state {state} not found in model")
-            return
-        
-        # get raw counts too
-        counts = self.frequencies.get(state, {})
-        total_count = sum(counts.values())
-        
-        print(f"\nstate: {state}")
-        print(f"total occurrences: {total_count}")
-        print(f"smoothing: {self.smoothing}")
-        print(f"\ntop 10 most likely next words:")
-        print(f"{'word':<15} {'count':<8} {'probability':<12}")
-        print("-" * 40)
-        
-        # sort by probability
-        sorted_probs = sorted(probs.items(), key=lambda x: x[1], reverse=True)[:10]
-        
-        for word, prob in sorted_probs:
-            count = counts.get(word, 0)
-            print(f"{word:<15} {count:<8} {prob:.4f} ({prob*100:.2f}%)")
-    
-    def _get_prob_of(self, state, word):
-        """
-        Compute probability of a single word given a state without
-        building a full vocab-sized dict — used by perplexity for speed.
-        """
+
         counts = self.frequencies.get(state, {})
         vocab_size = len(self.vocab)
 
         if self.smoothing == "laplace":
             total = sum(counts.values()) + vocab_size
+            probs = {word: (counts.get(word, 0) + 1) / total for word in self.vocab}
+        elif self.smoothing == "none":
+            if not counts:
+                return {}
+            total = sum(counts.values())
+            probs = {word: count / total for word, count in counts.items()}
+        else:
+            probs = {}
+
+        self._prob_cache[state] = probs
+        return probs
+
+    def _backoff(self, state):
+        """
+        Stupid backoff: if we haven't seen this exact state, drop the oldest
+        word and try with one less context word. Keeps going until we find
+        something or fall back to a uniform distribution.
+        """
+        probs = self._get_probs(state)
+        if probs:
+            return probs
+
+        while len(state) > 1:
+            state = state[1:]
+            probs = self._get_probs(state)
+            if probs:
+                return {w: p * self.backoff_discount for w, p in probs.items()}
+
+        # fallback: uniform distribution over vocab
+        return {w: 1.0 / len(self.vocab) for w in self.vocab}
+
+    def _sample(self, probs, temperature=1.0):
+        """
+        Sample a word from the probability distribution.
+
+        Temperature controls randomness:
+          < 1.0 -> more predictable (sharpens the distribution)
+          = 1.0 -> normal sampling
+          > 1.0 -> more random/creative (flattens the distribution)
+
+        The math: scale each prob by p^(1/T), then renormalize.
+        """
+        if not probs:
+            return random.choice(list(self.vocab))
+
+        words = list(probs.keys())
+        weights = list(probs.values())
+
+        if temperature != 1.0:
+            weights = [p ** (1.0 / temperature) for p in weights]
+            total = sum(weights)
+            if total == 0:
+                return random.choice(words)
+            weights = [w / total for w in weights]
+
+        return random.choices(words, weights=weights)[0]
+
+    def _postprocess(self, output):
+        """
+        Clean up the raw token list before returning as a string:
+        - capitalise the first word
+        - remove consecutive duplicate tokens ("the the" -> "the")
+        - ensure the output ends with terminal punctuation
+        - attach punctuation to the preceding word (no leading space)
+        """
+        if not output:
+            return ""
+
+        # remove consecutive duplicates
+        deduped = [output[0]]
+        for token in output[1:]:
+            if token != deduped[-1]:
+                deduped.append(token)
+
+        deduped[0] = deduped[0].capitalize()
+
+        # if the first token is punctuation, capitalize the first actual word instead
+        for i, token in enumerate(deduped):
+            if token[0].isalpha():
+                deduped[i] = token.capitalize()
+                break
+
+        if deduped[-1] not in {'.', '!', '?'}:
+            deduped.append('.')
+
+        NO_SPACE_BEFORE = set(",.'!?;:—–…\u201c\u201d\u2018\u2019()")
+        result = [deduped[0]]
+        for token in deduped[1:]:
+            result.append(token if token in NO_SPACE_BEFORE else " " + token)
+
+        return "".join(result)
+
+    def generate(self, length=50, start_seed=None, temperature=1.0, use_backoff=True):
+        """
+        Generate text one word at a time by repeatedly sampling from the
+        learned distribution.
+
+        length: words to generate
+        start_seed: optional starting phrase (must be exactly `order` words)
+        temperature: controls randomness (see _sample)
+        use_backoff: whether to handle unseen states gracefully
+        """
+        if not self.frequencies:
+            return "error: model hasn't been trained yet"
+
+        if start_seed:
+            words = start_seed.strip().split()
+            if len(words) != self.order:
+                return f"error: seed needs exactly {self.order} words for an order-{self.order} model"
+            state = tuple(words)
+            if state not in self.frequencies and not use_backoff:
+                return f"error: '{start_seed}' not seen in training data"
+        else:
+            state = random.choice(list(self.frequencies.keys()))
+
+        output = list(state)
+
+        for _ in range(length):
+            probs = self._backoff(state) if use_backoff else self._get_probs(state)
+            if not probs:
+                break
+            output.append(self._sample(probs, temperature))
+            state = tuple(output[-self.order:])
+
+        return self._postprocess(output)
+
+    def grammar_check(self, text):
+        """
+        Basic checks on generated text — used in the evaluation section.
+        Returns a dict of flags rather than a pass/fail so the report can
+        quote specific numbers.
+        """
+        tokens = text.split()
+        return {
+            "starts_capitalised": bool(tokens) and tokens[0][0].isupper(),
+            "ends_with_punctuation": bool(text.rstrip()) and text.rstrip()[-1] in '.!?',
+            # case-insensitive so "The the" is still caught after capitalisation
+            "has_repeated_tokens": any(a.lower() == b.lower() for a, b in zip(tokens, tokens[1:])),
+            "token_count": len(tokens),
+        }
+
+    def inspect_state(self, state_words):
+        """Print the top 10 most likely next words for a given state."""
+        state = tuple(state_words.split()) if isinstance(state_words, str) else tuple(state_words)
+
+        if len(state) != self.order:
+            print(f"error: state must be exactly {self.order} words")
+            return
+
+        probs = self._get_probs(state)
+        if not probs:
+            print(f"state {state} not found in model")
+            return
+
+        counts = self.frequencies.get(state, {})
+        total_count = sum(counts.values())
+
+        print(f"\nstate: {state}  (seen {total_count} times, smoothing={self.smoothing})")
+        print(f"\n{'word':<15} {'count':<8} {'probability':<12}")
+        print("-" * 40)
+        for word, prob in sorted(probs.items(), key=lambda x: x[1], reverse=True)[:10]:
+            print(f"{word:<15} {counts.get(word, 0):<8} {prob:.4f} ({prob * 100:.2f}%)")
+
+    def _get_prob_of(self, state, word):
+        """
+        P(word | state) — used by perplexity so we don't build a full vocab
+        dict every time (that would be slow on large models).
+        """
+        counts = self.frequencies.get(state, {})
+        if self.smoothing == "laplace":
+            total = sum(counts.values()) + len(self.vocab)
             return (counts.get(word, 0) + 1) / total
         else:
             if not counts:
                 return 0.0
-            total = sum(counts.values())
-            return counts.get(word, 0) / total
+            return counts.get(word, 0) / sum(counts.values())
 
     def perplexity(self, tokens):
         """
-        Calculate perplexity of the model on a sequence of tokens.
+        Perplexity = exp(-1/N * sum(log P(w_i | context)))
 
-        Perplexity = exp( -1/N * sum( log P(w_i | context) ) )
-
-        Lower = more coherent. Higher = more uncertain.
-
-        tokens: list of tokens (e.g. held-out test set)
-        returns: float perplexity score
+        Measures how "surprised" the model is by a sequence.
+        Lower = more coherent / better fit. Higher = model struggles.
         """
         if len(tokens) <= self.order:
-            raise ValueError(f"need more than {self.order} tokens to evaluate")
+            raise ValueError(f"need more than {self.order} tokens")
 
         log_prob_sum = 0.0
         count = 0
 
         for i in range(len(tokens) - self.order):
-            state    = tuple(tokens[i : i + self.order])
-            next_word = tokens[i + self.order]
-            prob     = self._get_prob_of(state, next_word)
+            state = tuple(tokens[i: i + self.order])
+            prob = self._get_prob_of(state, tokens[i + self.order])
 
             if prob <= 0:
                 continue
 
+            prob = max(prob, 1e-10)  # avoid log(0) on very small probabilities
             log_prob_sum += math.log(prob)
             count += 1
 
         if count == 0:
+            print("warning: every token had probability 0, returning inf")
             return float('inf')
 
         return math.exp(-log_prob_sum / count)
 
-    def novel_trigram_ratio(self, text):
+    def novel_ngram_ratio(self, text):
         """
-        Calculate the proportion of trigrams in generated text that never
-        appeared in the training corpus.
-
-        A high ratio means the model is combining words in new ways (generative).
-        A low ratio means the output closely reproduces training sequences (reproductive).
-
-        text: generated string (space-separated tokens)
-        returns: float between 0.0 and 1.0
+        What fraction of (order+1)-grams in the output never appeared in the
+        training corpus? High = model is combining words in new ways. Low =
+        basically reproducing training sequences.
         """
-        if not hasattr(self, 'training_trigrams') or not self.training_trigrams:
-            raise RuntimeError("training_trigrams not available — retrain the model")
+        if not hasattr(self, 'training_ngrams') or not self.training_ngrams:
+            raise RuntimeError("training_ngrams not available — retrain the model")
 
         tokens = text.split()
-        if len(tokens) < 3:
+        n = self.order + 1
+        if len(tokens) < n:
             return 0.0
 
-        output_trigrams = [
-            (tokens[i], tokens[i+1], tokens[i+2])
-            for i in range(len(tokens) - 2)
-        ]
-
-        if not output_trigrams:
-            return 0.0
-
-        novel = sum(1 for tg in output_trigrams if tg not in self.training_trigrams)
-        return novel / len(output_trigrams)
+        output_ngrams = [tuple(tokens[i: i + n]) for i in range(len(tokens) - (n - 1))]
+        novel = sum(1 for ng in output_ngrams if ng not in self.training_ngrams)
+        return novel / len(output_ngrams)
 
     def get_stats(self):
-        """Get model statistics"""
+        """Return a dict of model stats — useful for sanity checks."""
         if not self.frequencies:
             return {"error": "model not trained"}
-        
-        # calculate average successors per state
+
         successor_counts = [len(nexts) for nexts in self.frequencies.values()]
-        avg_successors = sum(successor_counts) / len(successor_counts) if successor_counts else 0
-        
+        avg_successors = sum(successor_counts) / len(successor_counts)
+
         return {
             "order": self.order,
             "smoothing": self.smoothing,
             "unique_states": len(self.frequencies),
             "vocab_size": len(self.vocab),
             "avg_successors_per_state": round(avg_successors, 2),
-            "total_transitions": sum(sum(nexts.values()) for nexts in self.frequencies.values())
+            "total_transitions": sum(sum(v.values()) for v in self.frequencies.values()),
         }
-    
+
+    def compare_to_corpus(self, generated_text, pipeline):
+        """
+        Compare generated text metrics against the training corpus.
+        Useful for the evaluation section of the report.
+        """
+        gen_grade = pipeline.flesch_kincaid_grade(generated_text)
+        corpus_grade = pipeline.flesch_kincaid_grade(self._corpus_text) if hasattr(self, '_corpus_text') else None
+        return {
+            "generated_fk_grade": gen_grade,
+            "corpus_fk_grade": corpus_grade,
+            "grade_difference": round(abs(gen_grade - corpus_grade), 2) if corpus_grade else None,
+            "novel_ngram_ratio": self.novel_ngram_ratio(generated_text),
+        }
+
     def save_model(self, filepath):
-        """Save model to JSON file"""
-        # convert defaultdicts to regular dicts for JSON
-        freq_data = {
-            " ".join(state): dict(nexts) 
-            for state, nexts in self.frequencies.items()
-        }
-        
+        """Serialize the model to JSON."""
         data = {
             "order": self.order,
             "smoothing": self.smoothing,
+            "backoff_discount": self.backoff_discount,
             "vocab": list(self.vocab),
-            "frequencies": freq_data,
-            "training_trigrams": [list(tg) for tg in getattr(self, 'training_trigrams', set())],
-            "stats": self.get_stats()
+            "frequencies": {" ".join(state): dict(nexts) for state, nexts in self.frequencies.items()},
+            "training_ngrams": [list(ng) for ng in getattr(self, "training_ngrams", set())],
+            "stats": self.get_stats(),
         }
-        
-        with open(filepath, 'w', encoding='utf-8') as f:
+        with open(filepath, "w", encoding="utf-8") as f:
             json.dump(data, f, indent=2)
-        
         print(f"saved model to {filepath}")
-    
+
     @classmethod
     def load_model(cls, filepath):
-        """Load model from JSON file"""
-        with open(filepath, 'r', encoding='utf-8') as f:
+        """Load a previously saved model from JSON."""
+        with open(filepath, "r", encoding="utf-8") as f:
             data = json.load(f)
-        
-        # create instance
-        model = cls(order=data["order"], smoothing=data["smoothing"])
+
+        model = cls(order=data["order"], smoothing=data["smoothing"],
+                    backoff_discount=data.get("backoff_discount", 0.4))
         model.vocab = set(data["vocab"])
-        model.training_trigrams = set(tuple(tg) for tg in data.get("training_trigrams", []))
-        
-        # rebuild frequencies
+        model.training_ngrams = {tuple(ng) for ng in data.get("training_ngrams", [])}
+
         model.frequencies = defaultdict(lambda: defaultdict(int))
         for state_str, nexts in data["frequencies"].items():
             state = tuple(state_str.split())
             for word, count in nexts.items():
                 model.frequencies[state][word] = count
-        
+
         print(f"loaded model: {data['stats']['unique_states']:,} states, vocab: {data['stats']['vocab_size']:,}")
         return model

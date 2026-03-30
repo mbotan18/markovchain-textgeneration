@@ -3,159 +3,131 @@ import os
 import json
 from bs4 import BeautifulSoup
 
+
 class TextPipeline:
     """
-    Handles loading, cleaning, and tokenizing text files.
-    Supports both plain text and HTML files.
+    Handles loading + cleaning + tokenizing text files.
+    Supports both plain text and HTML input.
     """
-    
+
     def __init__(self, lowercase=False):
         self.lowercase = lowercase
-        
-        # regex pattern for tokenization
-        # matches words (including apostrophes) and punctuation
-        self.token_pattern = re.compile(r"[\w']+|[.,!?;:]")
-    
+
+        # expanded regex to handle real-world text properly:
+        # - contractions like don't and it's stay as one token
+        # - plain words only (letters) — filters out numeric IDs like pg21765
+        # - picks up dashes, ellipsis, curly quotes, and standard punctuation
+        self.token_pattern = re.compile(
+            r"[a-zA-Z]+'[a-zA-Z]+"       # contractions: don't, it's
+            r"|[a-zA-Z]+"                 # plain words (no digits or underscores)
+            r"|\u2014|\u2013"             # em dash, en dash
+            r"|\.{2,}|\u2026"             # ellipsis: ... or …
+            r"|[\u201c\u201d\u2018\u2019]"# curly quotes
+            r"|[.,!?;:()\[\]]"            # standard punctuation
+        )
+
     def clean_html(self, html_text):
-        """Remove HTML tags and extract clean text"""
-        soup = BeautifulSoup(html_text, 'html.parser')
-        
-        # remove script and style elements
-        for element in soup(["script", "style", "meta", "link"]):
-            element.decompose()
-        
-        # get text with spaces between elements
-        text = soup.get_text(separator=' ')
-        
-        # clean up whitespace
-        text = re.sub(r'\s+', ' ', text).strip()
-        
-        return text
-    
+        """Strip HTML tags and return plain text."""
+        soup = BeautifulSoup(html_text, "html.parser")
+        for tag in soup(["script", "style", "meta", "link"]):
+            tag.decompose()
+        return re.sub(r"\s+", " ", soup.get_text(separator=" ")).strip()
+
     def load_and_clean(self, filepath):
         """
-        Load a text or HTML file and return clean text.
-        Tries multiple encodings to handle different file types.
+        Read a file and return its text. Tries a few encodings because
+        Project Gutenberg files are sometimes latin-1 instead of utf-8.
         """
         if not os.path.exists(filepath):
             raise FileNotFoundError(f"file not found: {filepath}")
-        
-        # try reading with different encodings
+
+        if os.path.getsize(filepath) == 0:
+            raise ValueError(f"file is empty: {filepath}")
+
         content = None
-        for encoding in ['utf-8', 'latin-1', 'cp1252']:
+        for encoding in ["utf-8", "latin-1", "cp1252"]:
             try:
-                with open(filepath, 'r', encoding=encoding, errors='ignore') as f:
+                with open(filepath, "r", encoding=encoding, errors="ignore") as f:
                     content = f.read()
                 break
-            except:
+            except Exception:
                 continue
-        
+
         if content is None:
             raise ValueError(f"couldn't read file: {filepath}")
-        
-        # check if it's HTML
-        if filepath.lower().endswith(('.html', '.htm')):
+
+        if filepath.lower().endswith((".html", ".htm")):
             content = self.clean_html(content)
-        
+
         return content
-    
+
     def tokenize(self, text):
-        """
-        Split text into tokens (words and punctuation).
-        Returns a list of tokens.
-        """
-        # apply lowercase if requested
+        """Split text into a list of word/punctuation tokens."""
+        if not text or not text.strip():
+            raise ValueError("tokenize() received empty text")
+
         if self.lowercase:
             text = text.lower()
-        
-        # normalize whitespace
-        text = re.sub(r'\s+', ' ', text).strip()
-        
-        # extract tokens
+        text = re.sub(r"\s+", " ", text).strip()
         tokens = self.token_pattern.findall(text)
-        
+
+        if not tokens:
+            raise ValueError("tokenization produced 0 tokens — check input text")
+
         return tokens
-    
+
     def save_tokens(self, tokens, filepath):
-        """Save tokens to a JSON file"""
-        with open(filepath, 'w', encoding='utf-8') as f:
+        """Save a token list to JSON."""
+        with open(filepath, "w", encoding="utf-8") as f:
             json.dump(tokens, f)
-    
+
+    def split_train_test(self, tokens, test_ratio=0.1):
+        """
+        Split tokens into training and test sets.
+        Default is 90/10 which is pretty standard for language model evaluation.
+        """
+        if not 0 < test_ratio < 1:
+            raise ValueError(f"test_ratio must be between 0 and 1, got {test_ratio}")
+        split_idx = int(len(tokens) * (1 - test_ratio))
+        return tokens[:split_idx], tokens[split_idx:]
+
     def process_file(self, input_path, output_path=None):
         """
-        Complete pipeline: load -> clean -> tokenize -> save
-        Returns the tokens.
+        Full pipeline: load -> clean -> tokenize -> (optionally save).
+        Returns the token list.
         """
-        # load and clean
         text = self.load_and_clean(input_path)
-        
-        # tokenize
         tokens = self.tokenize(text)
-        
-        # save if output path provided
         if output_path:
             self.save_tokens(tokens, output_path)
-        
         return tokens
-    
+
     def flesch_kincaid_grade(self, text):
         """
-        Calculate the Flesch-Kincaid Grade Level of a text.
+        Flesch-Kincaid Grade Level:
+          FK = 0.39 * (words/sentences) + 11.8 * (syllables/words) - 15.59
 
-        FK Grade = 0.39 * (words/sentences) + 11.8 * (syllables/words) - 15.59
-
-        Higher grade = more complex prose. Comparing the training corpus score
-        against generated output reveals how well the model emulates the
-        stylistic complexity of its source material.
-
-        Returns a float representing approximate US school grade level.
+        Higher grade = more complex. I'm using this to compare how closely
+        the model's output matches the complexity of the training corpus.
         """
-        # sentence count — split on terminal punctuation
-        sentences = re.split(r'[.!?]+', text)
-        sentences = [s.strip() for s in sentences if s.strip()]
+        sentences = [s.strip() for s in re.split(r"[.!?]+", text) if s.strip()]
         sentence_count = max(len(sentences), 1)
 
-        # word count via tokeniser
         words = re.findall(r"[a-zA-Z']+", text)
         word_count = max(len(words), 1)
 
-        # syllable count — simple vowel-cluster heuristic
         def count_syllables(word):
-            word = word.lower().strip("'")
+            word = re.sub(r"e$", "", word.lower().strip("'"))
             if len(word) <= 3:
                 return 1
-            # remove silent trailing e
-            word = re.sub(r'e$', '', word)
-            vowel_groups = re.findall(r'[aeiouy]+', word)
-            return max(len(vowel_groups), 1)
+            return max(len(re.findall(r"[aeiouy]+", word)), 1)
 
         syllable_count = sum(count_syllables(w) for w in words)
-
-        words_per_sentence = word_count / sentence_count
-        syllables_per_word  = syllable_count / word_count
-
-        grade = 0.39 * words_per_sentence + 11.8 * syllables_per_word - 15.59
+        grade = 0.39 * (word_count / sentence_count) + 11.8 * (syllable_count / word_count) - 15.59
         return round(grade, 2)
 
     def get_vocab_size(self, tokens=None, filepath=None):
-        """Get unique word count from tokens or file"""
-        if tokens is None and filepath is not None:
-            text = self.load_and_clean(filepath)
-            tokens = self.tokenize(text)
-        
+        """Count unique tokens, either from a list or a file."""
+        if tokens is None and filepath:
+            tokens = self.tokenize(self.load_and_clean(filepath))
         return len(set(tokens)) if tokens else 0
-
-
-# quick test
-if __name__ == "__main__":
-    pipeline = TextPipeline()
-    
-    # test HTML cleaning
-    html = "<html><body><h1>Test</h1><p>This is a <b>test</b>.</p></body></html>"
-    clean = pipeline.clean_html(html)
-    print(f"cleaned html: {clean}")
-    
-    # test tokenization
-    tokens = pipeline.tokenize(clean)
-    print(f"tokens: {tokens}")
-    print(f"vocab size: {len(set(tokens))}")
