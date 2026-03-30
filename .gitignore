@@ -1,0 +1,44 @@
+# python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.Python
+
+# data
+data/raw/*
+data/processed/*
+!data/raw/.gitkeep
+!data/processed/.gitkeep
+
+# models
+models/*
+!models/.gitkeep
+
+# results
+results/*
+!results/.gitkeep
+
+# environment
+venv/
+env/
+.env
+
+# ide
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# os
+.DS_Store
+Thumbs.db
+
+# testing
+.pytest_cache/
+*.coverage
+htmlcov/
+
+# temp
+*.tmp
+*.log
