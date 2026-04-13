@@ -14,10 +14,11 @@ from src.preprocessing import TextPipeline
 model = None
 pipeline = TextPipeline()
 selected_files = []
+session_log = []  # records every generation made in this session for CSV export
 
 
-def novel_5gram_ratio(text, training_5grams):
-    tokens = text.split()
+def novel_5gram_ratio(tokens, training_5grams):
+    # accepts a token list (use pipeline.tokenize, not text.split())
     if len(tokens) < 5:
         return 0.0
     grams = [tuple(tokens[i:i+5]) for i in range(len(tokens) - 4)]
@@ -55,11 +56,17 @@ def do_train():
 
     def run():
         global model
-        all_tokens, all_text = [], []
-        for f in selected_files:
+        from concurrent.futures import ThreadPoolExecutor
+
+        def process_file(f):
             text = pipeline.load_and_clean(str(f))
-            all_text.append(text)
-            all_tokens.extend(pipeline.tokenize(text))
+            return text, pipeline.tokenize(text)
+
+        with ThreadPoolExecutor() as executor:
+            results = list(executor.map(process_file, selected_files))
+
+        all_text = [text for text, _ in results]
+        all_tokens = [tok for _, tokens in results for tok in tokens]
 
         model = MarkovChain(order=order, smoothing=smoothing)
 
@@ -154,7 +161,7 @@ def do_generate():
         messagebox.showinfo("Bad seed", f"Seed needs exactly {model.order} word(s)")
         return
 
-    text = model.generate(
+    text, gen_tokens = model.generate(
         length=int(length_var.get()),
         start_seed=seed_input,
         temperature=float(round(temp_var.get(), 1))
@@ -167,14 +174,14 @@ def do_generate():
 
     try:
         grade = pipeline.flesch_kincaid_grade(text)
-        novel = novel_5gram_ratio(text, model._training_5grams) if hasattr(model, '_training_5grams') else 0.0
+        novel = novel_5gram_ratio(gen_tokens, model._training_5grams) if hasattr(model, '_training_5grams') else 0.0
         gc    = model.grammar_check(text)
 
-        # only show perplexity metrics when trained on a single file
         if getattr(model, '_perplexity', None) is not None:
-            gen_ppl = model.perplexity(text.split())
+            gen_ppl = model.perplexity(gen_tokens)
             ppl_str = f"model ppl: {model._perplexity:.2f}   gen ppl: {gen_ppl:.2f}   "
         else:
+            gen_ppl = model.perplexity(gen_tokens) if len(gen_tokens) > model.order else None
             ppl_str = ""
 
         metrics_var.set(
@@ -184,6 +191,27 @@ def do_generate():
             f"capitalised: {gc['starts_capitalised']}   "
             f"ends punct: {gc['ends_with_punctuation']}"
         )
+
+        # record this generation in the session log for CSV export
+        session_log.append({
+            "generation_index": len(session_log) + 1,
+            "model_order": model.order,
+            "smoothing": model.smoothing,
+            "temperature": float(round(temp_var.get(), 1)),
+            "length_requested": int(length_var.get()),
+            "seed": seed_input or "(random)",
+            "held_out_perplexity": round(model._perplexity, 2) if getattr(model, '_perplexity', None) is not None else "n/a",
+            "generated_perplexity": round(gen_ppl, 2) if gen_ppl is not None else "n/a",
+            "novel_5gram_ratio": round(novel, 4),
+            "fk_grade": round(grade, 2),
+            "corpus_fk_grade": round(pipeline.flesch_kincaid_grade(model._corpus_text), 2) if hasattr(model, '_corpus_text') else "n/a",
+            "starts_capitalised": gc["starts_capitalised"],
+            "ends_with_punctuation": gc["ends_with_punctuation"],
+            "has_repeated_tokens": gc["has_repeated_tokens"],
+            "token_count": gc["token_count"],
+            "generated_text": text,
+        })
+        log_count_var.set(f"session log: {len(session_log)} generation(s)")
     except Exception as e:
         metrics_var.set(f"metrics unavailable: {e}")
 
@@ -205,57 +233,37 @@ def do_save_output():
 
 
 def do_export_eval():
-    if model is None:
-        messagebox.showinfo("Not ready", "Train a model first")
-        return
-    if not hasattr(model, '_corpus_tokens') or not model._corpus_tokens:
-        messagebox.showinfo("Not available",
-            "Evaluation requires a model trained in this session")
+    if not session_log:
+        messagebox.showinfo("Nothing to export",
+            "Generate some text first — the session log is empty.")
         return
 
     path = filedialog.asksaveasfilename(
-        title="Export evaluation results",
+        title="Export session log",
         defaultextension=".csv",
         filetypes=[("CSV", "*.csv")]
     )
     if not path:
         return
 
-    status_var.set("running evaluation...")
-
-    def run_eval():
-        tokens = model._corpus_tokens
-        split_idx = int(len(tokens) * 0.9)
-        train_tok, test_tok = tokens[:split_idx], tokens[split_idx:]
-
-        eval_model = MarkovChain(order=model.order, smoothing=model.smoothing)
-        eval_model.train(train_tok, show_progress=False)
-
-        held_out_ppl = eval_model.perplexity(test_tok) if len(test_tok) > model.order else None
-        corpus_grade = pipeline.flesch_kincaid_grade(model._corpus_text)
-
-        rows = []
-        for temp in [0.5, 1.0, 1.5]:
-            for _ in range(5):
-                sample = eval_model.generate(length=50, temperature=temp)
-                rows.append({
-                    "temperature": temp,
-                    "perplexity": round(eval_model.perplexity(sample.split()), 2),
-                    "novel_ngram_ratio": round(eval_model.novel_ngram_ratio(sample), 4),
-                    "fk_grade": round(pipeline.flesch_kincaid_grade(sample), 2),
-                    "corpus_fk_grade": corpus_grade,
-                    "held_out_perplexity": round(held_out_ppl, 2) if held_out_ppl else "n/a",
-                    "sample_snippet": sample[:80],
-                })
-
+    try:
         with open(path, "w", newline="", encoding="utf-8") as f:
-            writer = csv.DictWriter(f, fieldnames=rows[0].keys())
+            writer = csv.DictWriter(f, fieldnames=session_log[0].keys())
             writer.writeheader()
-            writer.writerows(rows)
+            writer.writerows(session_log)
+        status_var.set(f"exported {len(session_log)} generation(s) to {Path(path).name}")
+    except Exception as e:
+        messagebox.showerror("Export error", str(e))
 
-        root.after(0, lambda: status_var.set(f"evaluation exported to {Path(path).name}"))
 
-    threading.Thread(target=run_eval, daemon=True).start()
+def do_clear_log():
+    if not session_log:
+        return
+    if messagebox.askyesno("Clear log",
+            f"Clear all {len(session_log)} logged generation(s)?"):
+        session_log.clear()
+        log_count_var.set("session log: 0 generation(s)")
+        status_var.set("session log cleared")
 
 
 # UI
@@ -341,14 +349,21 @@ metrics_var = tk.StringVar(value="")
 ttk.Label(gen_frame, textvariable=metrics_var, foreground='gray',
           wraplength=420).grid(row=6, column=0, columnspan=2, sticky='w', pady=(4, 0))
 
+log_count_var = tk.StringVar(value="session log: 0 generation(s)")
+ttk.Label(gen_frame, textvariable=log_count_var, foreground='gray').grid(
+    row=7, column=0, columnspan=2, sticky='w', pady=(2, 0))
+
 act_frame = ttk.Frame(gen_frame)
-act_frame.grid(row=7, column=0, columnspan=2, sticky='ew', pady=(6, 0))
+act_frame.grid(row=8, column=0, columnspan=2, sticky='ew', pady=(6, 0))
 act_frame.columnconfigure(0, weight=1)
 act_frame.columnconfigure(1, weight=1)
+act_frame.columnconfigure(2, weight=1)
 ttk.Button(act_frame, text="Save Output...", command=do_save_output).grid(
     row=0, column=0, sticky='ew', padx=(0, 3))
-ttk.Button(act_frame, text="Export Evaluation CSV...", command=do_export_eval).grid(
-    row=0, column=1, sticky='ew')
+ttk.Button(act_frame, text="Export Session Log...", command=do_export_eval).grid(
+    row=0, column=1, sticky='ew', padx=(0, 3))
+ttk.Button(act_frame, text="Clear Log", command=do_clear_log).grid(
+    row=0, column=2, sticky='ew')
 
 root.columnconfigure(0, weight=1)
 root.columnconfigure(1, weight=2)
