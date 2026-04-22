@@ -12,22 +12,28 @@ from src.preprocessing import TextPipeline
 
 
 def test_model_learns_correct_transitions():
+    # after training, the right next words should show up in the table
     pipeline = TextPipeline()
     tokens = pipeline.tokenize("I am having breakfast. I am having lunch. I am having dinner.")
     model = MarkovChain(order=2, smoothing="none")
     model.train(tokens, show_progress=False)
+
     assert "having" in model.frequencies[("I", "am")]
     nexts = model.frequencies[("am", "having")]
-    assert "breakfast" in nexts and "lunch" in nexts and "dinner" in nexts
+    assert "breakfast" in nexts
+    assert "lunch" in nexts
+    assert "dinner" in nexts
 
 
 def test_training_on_too_few_tokens_raises():
+    # should fail if there aren't enough tokens to train
     model = MarkovChain(order=2)
     with pytest.raises(ValueError):
         model.train(["only", "two"], show_progress=False)
 
 
 def test_laplace_smoothing_nonzero_for_unseen_words(sample_tokens, trained_model):
+    # under laplace smoothing, every word should have a non-zero probability
     probs = trained_model._get_probs(("the", "quick"))
     for word in trained_model.vocab:
         assert probs[word] > 0
@@ -45,7 +51,8 @@ def test_generate_ends_with_punctuation(trained_model):
 
 
 def test_high_temperature_produces_more_variety_than_low(trained_model):
-    low  = len(set(trained_model.generate(length=15, temperature=0.3)[0] for _ in range(20)))
+    # higher temperature should give more variety in outputs (on average)
+    low = len(set(trained_model.generate(length=15, temperature=0.3)[0] for _ in range(20)))
     high = len(set(trained_model.generate(length=15, temperature=1.8)[0] for _ in range(20)))
     assert high >= low
 
@@ -71,6 +78,7 @@ def test_grammar_check_keys(trained_model):
 
 
 def test_save_and_load_round_trip(trained_model):
+    # save and reload, then check model still works
     with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as f:
         path = f.name
     try:
@@ -88,7 +96,8 @@ def test_save_and_load_round_trip(trained_model):
 def test_tokenize_keeps_contractions_intact():
     pipeline = TextPipeline()
     tokens = pipeline.tokenize("I don't know if it's going to work")
-    assert "don't" in tokens and "it's" in tokens
+    assert "don't" in tokens
+    assert "it's" in tokens
 
 
 def test_tokenize_empty_string_raises():
